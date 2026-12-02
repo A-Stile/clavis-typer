@@ -4,6 +4,13 @@ import {
   getLanguage,
   snippetsFor,
 } from "./snippets.js";
+import { api } from "./api.js";
+import {
+  BOARD_LIMITS,
+  BOARD_DIFFICULTIES,
+  boardTargetChars,
+  normalizeBoardQuery,
+} from "./ranked.js";
 
 const STORAGE_KEY = "clavis.v1";
 const LEGACY_STORAGE_KEY = "progtype.v1";
@@ -86,6 +93,20 @@ let restartTimer = null;
 let commandSelection = 0;
 let commandResults = [];
 const snippetBags = new Map();
+
+let authUser = null;
+let authMode = "login";
+let dailyChallenge = null;
+let leaderboardData = null;
+let leaderboardError = "";
+let boardChallenge = null;
+let boardData = null;
+let boardError = "";
+let botData = null;
+let botError = "";
+let repeatContext = null;
+let boardRequest = 0;
+let botRequest = 0;
 
 function defaultSettings() {
   return {
@@ -357,6 +378,21 @@ function consistencyOf(samples) {
   const variance = average(values.map((value) => (value - mean) ** 2));
   const deviation = Math.sqrt(variance);
   return Math.max(0, Math.min(100, Math.round(100 - (deviation / mean) * 100)));
+}
+
+function integritySummary(test) {
+  const integrity = test?.integrity || {};
+  return {
+    keystrokes: Number(test?.typedCount) || 0,
+    backspaces: Number(integrity.backspaces) || 0,
+    pasteAttempts: Number(integrity.pasteAttempts) || 0,
+    bulkInputs: Number(integrity.bulkInputs) || 0,
+    bulkInputChars: Number(integrity.bulkInputChars) || 0,
+    untrustedEvents: Number(integrity.untrustedEvents) || 0,
+    focusLosses: Number(integrity.focusLosses) || 0,
+    automation: Boolean(integrity.automation),
+    intervals: Array.isArray(integrity.intervals) ? integrity.intervals.slice(-480) : [],
+  };
 }
 
 function computeStreaks(tests) {
@@ -676,7 +712,7 @@ function renderProfileChart(tests) {
 }
 
 function renderProfileIdentity() {
-  const name = store.profile.name || "guest";
+  const name = authUser?.username || store.profile.name || "guest";
   $$("[data-username]").forEach((node) => {
     node.textContent = name;
   });
@@ -814,6 +850,7 @@ function cacheElements() {
   el.viewTest = $("#view-test");
   el.viewResults = $("#view-results");
   el.viewProfile = $("#view-profile");
+  el.viewLeaderboard = $("#view-leaderboard");
   el.viewAbout = $("#view-about");
   el.navLinks = $$(".nav-link");
   el.themeToggle = $("#themeToggle");
@@ -826,6 +863,7 @@ function cacheElements() {
   el.difficultyGroup = $("#difficultyGroup");
   el.restartButton = $("#restartButton");
   el.cycleButton = $("#cycleButton");
+  el.customButton = $("#customButton");
   el.snippetPath = $("#snippetPath");
   el.timerDisplay = $("#timerDisplay");
   el.timerValue = $("#timerValue");
@@ -842,6 +880,7 @@ function cacheElements() {
   el.liveErrors = $("#liveErrors");
   el.liveErrorsStat = $("#liveErrorsStat");
   el.resultPb = $("#resultPb");
+  el.resultRank = $("#resultRank");
   el.resultContext = $("#resultContext");
   el.resultWpm = $("#resultWpm");
   el.resultAcc = $("#resultAcc");
@@ -864,6 +903,27 @@ function cacheElements() {
   el.heatmapLabels = $("#heatmapLabels");
   el.historyBody = $("#historyBody");
   el.languageMix = $("#languageMix");
+  el.dailyStartButton = $("#dailyStartButton");
+  el.dailyTitle = $("#dailyTitle");
+  el.dailyMeta = $("#dailyMeta");
+  el.dailyCopy = $("#dailyCopy");
+  el.dailyPreview = $("#dailyPreview");
+  el.accountBox = $("#accountBox");
+  el.ladderNote = $("#ladderNote");
+  el.ladderBody = $("#ladderBody");
+  el.boardLanguage = $("#boardLanguage");
+  el.boardLimit = $("#boardLimit");
+  el.boardDifficulty = $("#boardDifficulty");
+  el.boardStartButton = $("#boardStartButton");
+  el.boardTitle = $("#boardTitle");
+  el.boardMeta = $("#boardMeta");
+  el.boardCopy = $("#boardCopy");
+  el.boardPreview = $("#boardPreview");
+  el.boardLadderNote = $("#boardLadderNote");
+  el.boardLadderBody = $("#boardLadderBody");
+  el.botPanel = $("#botPanel");
+  el.botLadderNote = $("#botLadderNote");
+  el.botLadderBody = $("#botLadderBody");
   el.settingsModal = $("#settingsModal");
   el.closeSettings = $("#closeSettings");
   el.saveSettings = $("#saveSettings");
@@ -874,6 +934,12 @@ function cacheElements() {
   el.clearDataButton = $("#clearDataButton");
   el.modalClearButton = $("#modalClearButton");
   el.storageNote = $("#storageNote");
+  el.customModal = $("#customModal");
+  el.closeCustom = $("#closeCustom");
+  el.cancelCustom = $("#cancelCustom");
+  el.startCustom = $("#startCustom");
+  el.customLanguage = $("#customLanguage");
+  el.customCode = $("#customCode");
   el.toast = $("#toast");
   el.restartHint = $("#restartHint");
   el.commandPalette = $("#commandPalette");
@@ -888,9 +954,12 @@ function init() {
   applyPreferences();
   renderProfileIdentity();
   buildLanguageMenu();
+  buildCustomLanguageOptions();
+  buildBoardOptions();
   buildThemeGrid();
   bindEvents();
   newTest({ autofocus: false });
+  void refreshSession();
   window.setTimeout(() => {
     if (currentView === "test" && !el.settingsModal.classList.contains("is-open")) focusInput();
   }, 260);
@@ -904,6 +973,7 @@ function setView(name) {
     test: el.viewTest,
     results: el.viewResults,
     profile: el.viewProfile,
+    leaderboard: el.viewLeaderboard,
     about: el.viewAbout,
   };
   Object.entries(views).forEach(([key, view]) => {
@@ -918,11 +988,13 @@ function setView(name) {
     el.typingInput.blur();
   }
   if (name === "profile") renderProfile();
+  if (name === "leaderboard") void loadLeaderboard();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
 function navigate(name) {
   closeSettings();
+  closeCustom();
   closeLanguagePopover();
   if (name === "test") {
     startNewTest({ autofocus: true });
@@ -940,7 +1012,12 @@ function abandonTest() {
 }
 
 function focusInput() {
-  if (currentView !== "test" || !activeTest || el.settingsModal.classList.contains("is-open")) return;
+  if (
+    currentView !== "test" ||
+    !activeTest ||
+    el.settingsModal.classList.contains("is-open") ||
+    el.customModal.classList.contains("is-open")
+  ) return;
   el.typingInput.focus({ preventScroll: true });
 }
 
@@ -952,6 +1029,41 @@ function buildLanguageMenu() {
       <small>${language.short}</small>
     </button>`,
   ).join("");
+}
+
+function buildCustomLanguageOptions() {
+  el.customLanguage.innerHTML = LANGUAGES.map(
+    (language) => `<option value="${language.id}">${escapeHtml(language.name)}</option>`,
+  ).join("");
+  el.customLanguage.value = store.settings.language;
+}
+
+function buildBoardOptions() {
+  el.boardLanguage.innerHTML = LANGUAGES.map(
+    (language) => `<option value="${language.id}">${escapeHtml(language.name)}</option>`,
+  ).join("");
+  el.boardLimit.innerHTML = BOARD_LIMITS.map(
+    (seconds) => `<option value="${seconds}">${seconds}s</option>`,
+  ).join("");
+  el.boardDifficulty.innerHTML = BOARD_DIFFICULTIES.map(
+    (difficulty) => `<option value="${difficulty}">${difficulty}</option>`,
+  ).join("");
+
+  el.boardLanguage.value = store.settings.language;
+  el.boardLimit.value = String(
+    BOARD_LIMITS.includes(Number(store.settings.limit)) ? Number(store.settings.limit) : 30,
+  );
+  el.boardDifficulty.value = BOARD_DIFFICULTIES.includes(store.settings.difficulty)
+    ? store.settings.difficulty
+    : "medium";
+}
+
+function readBoardQuery() {
+  return normalizeBoardQuery({
+    language: el.boardLanguage.value,
+    difficulty: el.boardDifficulty.value,
+    limit: el.boardLimit.value,
+  });
 }
 
 function renderConfig() {
@@ -1075,6 +1187,548 @@ function toggleLanguagePopover() {
   el.languageButton.setAttribute("aria-expanded", String(open));
 }
 
+function openCustom() {
+  closeLanguagePopover();
+  el.customLanguage.value = store.settings.language;
+  pauseForSettings();
+  el.customModal.inert = false;
+  el.customModal.classList.add("is-open");
+  el.customModal.setAttribute("aria-hidden", "false");
+  document.body.classList.add("modal-open");
+  el.customCode.focus();
+}
+
+function closeCustom() {
+  if (!el.customModal.classList.contains("is-open")) return;
+  el.customModal.classList.remove("is-open");
+  el.customModal.setAttribute("aria-hidden", "true");
+  el.customModal.inert = true;
+  document.body.classList.remove("modal-open");
+  resumeFromSettings();
+  if (currentView === "test") focusInput();
+}
+
+function startCustomTest() {
+  const code = normalizeCode(el.customCode.value);
+  if (!code.trim()) {
+    showToast("paste some code first");
+    el.customCode.focus();
+    return;
+  }
+  const language = el.customLanguage.value;
+  store.settings.language = language;
+  saveStore();
+  renderConfig();
+  const snippet = {
+    title: "your pasted code",
+    difficulty: "custom",
+    code,
+  };
+  closeCustom();
+  startNewTest({ snippet, source: "custom", autofocus: true });
+  showToast(`custom ${getLanguage(language).name.toLowerCase()} loaded`);
+}
+
+async function refreshSession() {
+  try {
+    const payload = await api.get("/api/me");
+    authUser = payload.user || null;
+  } catch {
+    authUser = null;
+  }
+  renderProfileIdentity();
+  if (currentView === "leaderboard") renderAccountBox();
+}
+
+async function loadLeaderboard() {
+  leaderboardError = "";
+  el.dailyTitle.textContent = dailyChallenge?.title || "loading…";
+  el.ladderBody.innerHTML = '<tr><td colspan="6" class="history-empty">loading today’s ladder…</td></tr>';
+  try {
+    const [dailyPayload, dailyBoard] = await Promise.all([
+      api.get("/api/daily"),
+      api.get("/api/leaderboard"),
+    ]);
+    dailyChallenge = dailyPayload.challenge;
+    leaderboardData = dailyBoard;
+    authUser = dailyBoard.account || null;
+    renderDailyCard();
+    renderLadder();
+    renderProfileIdentity();
+  } catch (error) {
+    leaderboardError = error.message;
+    leaderboardData = null;
+    renderLeaderboardUnavailable();
+  }
+  await Promise.all([loadBoard(), loadBotLeaderboard()]);
+  renderAccountBox();
+}
+
+async function loadBoard() {
+  const query = readBoardQuery();
+  if (!query) {
+    boardError = "Choose a language, time and difficulty.";
+    boardChallenge = null;
+    boardData = null;
+    renderBoardUnavailable();
+    return;
+  }
+
+  const requestId = ++boardRequest;
+  boardError = "";
+  el.boardTitle.textContent = "loading…";
+  el.boardMeta.textContent = "—";
+  el.boardCopy.textContent = "Loading the ranked board…";
+  el.boardPreview.textContent = "";
+  el.boardLadderNote.textContent = "—";
+  el.boardLadderBody.innerHTML =
+    '<tr><td colspan="6" class="history-empty">loading this board…</td></tr>';
+  el.boardStartButton.disabled = true;
+
+  try {
+    const params = new URLSearchParams({
+      language: query.language,
+      difficulty: query.difficulty,
+      limit: String(query.limit),
+    });
+    const payload = await api.get(`/api/board?${params}`);
+    if (requestId !== boardRequest) return;
+    boardChallenge = payload.challenge;
+    boardData = payload.board;
+    authUser = payload.board.account || null;
+    renderBoardCard();
+    renderBoardLadder();
+    renderProfileIdentity();
+    renderAccountBox();
+  } catch (error) {
+    if (requestId !== boardRequest) return;
+    boardError = error.message;
+    boardChallenge = null;
+    boardData = null;
+    renderBoardUnavailable();
+    renderAccountBox();
+  }
+}
+
+async function loadBotLeaderboard() {
+  const requestId = ++botRequest;
+  botError = "";
+  el.botLadderNote.textContent = "—";
+  el.botLadderBody.innerHTML =
+    '<tr><td colspan="6" class="history-empty">loading the quarantine ladder…</td></tr>';
+  try {
+    const payload = await api.get("/api/bots");
+    if (requestId !== botRequest) return;
+    botData = payload;
+    renderBotLadder();
+  } catch (error) {
+    if (requestId !== botRequest) return;
+    botError = error.message;
+    botData = null;
+    renderBotUnavailable();
+  }
+}
+
+function renderDailyCard() {
+  if (!dailyChallenge) return;
+  const language = getLanguage(dailyChallenge.language);
+  el.dailyTitle.textContent = dailyChallenge.title;
+  el.dailyMeta.textContent = `${language.name.toLowerCase()} · ${dailyChallenge.chars} chars · ${dailyChallenge.date}`;
+  el.dailyCopy.textContent =
+    "The same snippet for every registered typist. Full-snippet mode, ranked by WPM, with 85% accuracy required.";
+  el.dailyPreview.textContent = dailyChallenge.code.split("\n").slice(0, 5).join("\n");
+}
+
+function renderAccountBox() {
+  if (leaderboardError && boardError) {
+    el.accountBox.innerHTML = `
+      <div class="panel-heading">
+        <div><span class="panel-label">account</span><h2>leaderboard offline</h2></div>
+      </div>
+      <p class="auth-hint">${escapeHtml(leaderboardError || boardError)}</p>`;
+    return;
+  }
+
+  if (authUser) {
+    if (authUser.isBot) {
+      const reasons = authUser.bot?.reasons || [];
+      const botMe = botData?.entries?.find((entry) => entry.isMe);
+      el.accountBox.innerHTML = `
+        <div class="panel-heading">
+          <div><span class="panel-label">account</span><h2>${escapeHtml(authUser.username)}</h2></div>
+          <span class="bot-tag">bot</span>
+        </div>
+        <div class="account-signed bot-account">
+          <p class="auth-hint">
+            Permanently quarantined on ${escapeHtml(formatDateShort(authUser.bot?.flaggedAt || new Date()))}.
+            Human ladders ignore this account; its best run is preserved on the bot board${
+              botMe ? ` at <strong>#${botMe.rank}</strong>` : ""
+            }.
+          </p>
+          <ul class="bot-reasons">
+            ${reasons
+              .slice(0, 4)
+              .map(
+                (reason) =>
+                  `<li><strong>${escapeHtml(reason.label || reason.code)}</strong><span>${escapeHtml(reason.detail || "")}</span></li>`,
+              )
+              .join("")}
+          </ul>
+          <button class="secondary-button" type="button" data-account-action="logout">sign out</button>
+        </div>`;
+      return;
+    }
+
+    const dailyMine = leaderboardData?.me;
+    const boardMine = boardData?.me;
+    const boardLabel = boardChallenge
+      ? `${getLanguage(boardChallenge.language).name.toLowerCase()} ${boardChallenge.difficulty} ${boardChallenge.limit}s`
+      : "the selected board";
+    el.accountBox.innerHTML = `
+      <div class="panel-heading">
+        <div><span class="panel-label">account</span><h2>${escapeHtml(authUser.username)}</h2></div>
+      </div>
+      <div class="account-signed">
+        <p class="auth-hint">
+          ${
+            dailyMine
+              ? `Daily best: <strong>#${dailyMine.rank}</strong> with ${dailyMine.wpm} wpm.`
+              : "No daily score yet."
+          }
+          <br />
+          ${
+            boardMine
+              ? `${escapeHtml(boardChallenge?.title || "Board")} best: <strong>#${boardMine.rank}</strong> with ${boardMine.wpm} wpm.`
+              : `No score on ${escapeHtml(boardLabel)} yet.`
+          }
+        </p>
+        <button class="secondary-button" type="button" data-account-action="logout">sign out</button>
+      </div>`;
+    return;
+  }
+
+  el.accountBox.innerHTML = `
+    <div class="panel-heading">
+      <div><span class="panel-label">account</span><h2>${authMode === "login" ? "sign in" : "create account"}</h2></div>
+    </div>
+    <div class="auth-tabs" role="tablist" aria-label="Account mode">
+      <button class="auth-tab ${authMode === "login" ? "is-active" : ""}" type="button" data-auth-mode="login">sign in</button>
+      <button class="auth-tab ${authMode === "register" ? "is-active" : ""}" type="button" data-auth-mode="register">create</button>
+    </div>
+    <form class="auth-form" id="authForm">
+      <label class="field">
+        <span>username</span>
+        <input id="authUsername" name="username" type="text" minlength="3" maxlength="18" autocomplete="username" required />
+      </label>
+      <label class="field">
+        <span>password</span>
+        <input id="authPassword" name="password" type="password" minlength="8" maxlength="128" autocomplete="${authMode === "login" ? "current-password" : "new-password"}" required />
+      </label>
+      <p class="auth-error" id="authError" hidden></p>
+      <button class="primary-button" type="submit">${authMode === "login" ? "sign in" : "create account"}</button>
+    </form>
+    <p class="auth-hint">A real account is required to post a score. Guest runs never enter the ladder.</p>`;
+}
+
+function renderLadder() {
+  if (!leaderboardData) return;
+  const { entries, total, me } = leaderboardData;
+  if (!entries.length) {
+    el.ladderBody.innerHTML =
+      '<tr><td colspan="6" class="history-empty">No ranked runs yet. Finish today’s challenge to be first.</td></tr>';
+  } else {
+    el.ladderBody.innerHTML = entries
+      .map(
+        (entry) => `<tr class="ladder-row${entry.isMe ? " is-me" : ""}">
+          <td>#${entry.rank}</td>
+          <td>${escapeHtml(entry.username)}${entry.isMe ? " <small>you</small>" : ""}</td>
+          <td>${entry.wpm}</td>
+          <td>${Math.round(entry.accuracy)}%</td>
+          <td>${formatTestTime(entry.duration)}</td>
+          <td class="align-right">${formatDateShort(entry.createdAt)}</td>
+        </tr>`,
+      )
+      .join("");
+  }
+  const mine = me ? ` · your best #${me.rank} (${me.wpm} wpm)` : "";
+  el.ladderNote.textContent = total
+    ? `${total} ranked ${total === 1 ? "typist" : "typists"}${mine}`
+    : "no ranked runs yet";
+}
+
+function renderBoardCard() {
+  if (!boardChallenge) return;
+  el.boardTitle.textContent = boardChallenge.title;
+  el.boardMeta.textContent = `${boardChallenge.chars} chars · fixed challenge`;
+  el.boardCopy.textContent =
+    "Every ranked run on this board uses the same fixed text, generated long enough that the timer always runs out first. Accuracy must be at least 85%.";
+  el.boardPreview.textContent = boardChallenge.code.split("\n").slice(0, 4).join("\n");
+  el.boardStartButton.disabled = false;
+}
+
+function renderBoardLadder() {
+  if (!boardData) return;
+  const { entries, total, me } = boardData;
+  if (!entries.length) {
+    el.boardLadderBody.innerHTML =
+      '<tr><td colspan="6" class="history-empty">No ranked runs on this board yet. Start it and set the first score.</td></tr>';
+  } else {
+    el.boardLadderBody.innerHTML = entries
+      .map(
+        (entry) => `<tr class="ladder-row${entry.isMe ? " is-me" : ""}">
+          <td>#${entry.rank}</td>
+          <td>${escapeHtml(entry.username)}${entry.isMe ? " <small>you</small>" : ""}</td>
+          <td>${entry.wpm}</td>
+          <td>${Math.round(entry.accuracy)}%</td>
+          <td>${formatTestTime(entry.duration)}</td>
+          <td class="align-right">${formatDateShort(entry.createdAt)}</td>
+        </tr>`,
+      )
+      .join("");
+  }
+  const mine = me ? ` · your best #${me.rank} (${me.wpm} wpm)` : "";
+  el.boardLadderNote.textContent = total
+    ? `${total} ranked ${total === 1 ? "typist" : "typists"}${mine}`
+    : "no ranked runs yet";
+}
+
+function renderBotLadder() {
+  if (!botData) return;
+  const { entries, total } = botData;
+  if (!entries.length) {
+    el.botLadderBody.innerHTML =
+      '<tr><td colspan="6" class="history-empty">No accounts quarantined. Keep the ladders honest.</td></tr>';
+  } else {
+    el.botLadderBody.innerHTML = entries
+      .map((entry) => {
+        const reason = entry.bot?.reasons?.[0];
+        return `<tr class="ladder-row bot-row${entry.isMe ? " is-me" : ""}">
+          <td>#${entry.rank}</td>
+          <td>
+            <span class="bot-name">${escapeHtml(entry.username)}${entry.isMe ? " <small>you</small>" : ""}</span>
+            <span class="bot-reason">${escapeHtml(reason?.label || "integrity failure")}</span>
+          </td>
+          <td>${entry.wpm}</td>
+          <td>${escapeHtml(entry.run)}</td>
+          <td class="bot-detail-cell" title="${escapeHtml(reason?.detail || "")}">${escapeHtml(reason?.detail || "multiple integrity signals")}</td>
+          <td class="align-right">${formatDateShort(entry.bot?.flaggedAt || entry.createdAt)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+  el.botLadderNote.textContent = total
+    ? `${total} quarantined ${total === 1 ? "account" : "accounts"}`
+    : "no bots caught";
+}
+
+function renderBotUnavailable() {
+  el.botLadderNote.textContent = "—";
+  el.botLadderBody.innerHTML = `<tr><td colspan="6" class="history-empty">${escapeHtml(
+    botError || "Bot ladder unavailable.",
+  )}</td></tr>`;
+}
+
+function renderBoardUnavailable() {
+  el.boardTitle.textContent = "board offline";
+  el.boardMeta.textContent = "no api";
+  el.boardCopy.textContent = boardError;
+  el.boardPreview.textContent = "";
+  el.boardLadderNote.textContent = "—";
+  el.boardLadderBody.innerHTML =
+    '<tr><td colspan="6" class="history-empty">Start the Node server or configure the API URL to use ranked boards.</td></tr>';
+  el.boardStartButton.disabled = true;
+}
+
+function renderLeaderboardUnavailable() {
+  el.dailyTitle.textContent = "leaderboard offline";
+  el.dailyMeta.textContent = "no api";
+  el.dailyCopy.textContent = leaderboardError;
+  el.dailyPreview.textContent = "";
+  el.ladderNote.textContent = "—";
+  el.ladderBody.innerHTML =
+    '<tr><td colspan="6" class="history-empty">Start the Node server or configure the API URL to use the leaderboard.</td></tr>';
+  renderAccountBox();
+}
+
+async function startDailyChallenge() {
+  if (!dailyChallenge) await loadLeaderboard();
+  if (!dailyChallenge) {
+    showToast("daily challenge unavailable");
+    return;
+  }
+  if (store.settings.language !== dailyChallenge.language) {
+    store.settings.language = dailyChallenge.language;
+    saveStore();
+    renderConfig();
+  }
+  startNewTest({
+    snippet: {
+      title: dailyChallenge.title,
+      difficulty: "daily",
+      code: dailyChallenge.code,
+    },
+    source: "daily",
+    challenge: dailyChallenge,
+    limit: 0,
+    autofocus: true,
+  });
+}
+
+async function startBoardChallenge() {
+  const query = readBoardQuery();
+  const stale =
+    !boardChallenge ||
+    !query ||
+    boardChallenge.language !== query.language ||
+    boardChallenge.difficulty !== query.difficulty ||
+    Number(boardChallenge.limit) !== query.limit;
+  if (stale) await loadBoard();
+  if (!boardChallenge) {
+    showToast("ranked board unavailable");
+    return;
+  }
+  store.settings.language = boardChallenge.language;
+  store.settings.difficulty = boardChallenge.difficulty;
+  store.settings.limit = boardChallenge.limit;
+  saveStore();
+  renderConfig();
+  startNewTest({
+    snippet: {
+      title: boardChallenge.title,
+      difficulty: boardChallenge.difficulty,
+      code: boardChallenge.code,
+    },
+    source: "board",
+    challenge: boardChallenge,
+    difficulty: boardChallenge.difficulty,
+    limit: boardChallenge.limit,
+    autofocus: true,
+  });
+}
+
+function setResultRank(text = "", tone = "") {
+  if (!el.resultRank) return;
+  el.resultRank.hidden = !text;
+  el.resultRank.textContent = text;
+  el.resultRank.classList.toggle("is-bot", tone === "bot");
+}
+
+async function submitRankedScore(record) {
+  if (!record || !["daily", "board"].includes(record.source) || !record.challengeId) return;
+  const label = record.source === "daily" ? "today" : "board";
+  if (!authUser) {
+    if (lastResult?.id === record.id) setResultRank("sign in on leaderboard to rank");
+    return;
+  }
+  if (lastResult?.id === record.id) setResultRank("submitting…");
+  try {
+    const payload = await api.post("/api/scores", {
+      clientId: record.id,
+      challengeId: record.challengeId,
+      language: record.language,
+      difficulty: record.difficulty,
+      limit: record.limit,
+      chars: record.chars,
+      wpm: record.wpm,
+      raw: record.raw,
+      accuracy: record.accuracy,
+      consistency: record.consistency,
+      duration: record.duration,
+      telemetry: record.telemetry || null,
+    });
+    record.submitted = true;
+    record.rank = payload.rank;
+    record.botRank = payload.botRank;
+    record.flagged = Boolean(payload.flagged);
+    record.bot = payload.bot || null;
+    record.improved = payload.improved;
+    saveStore();
+    if (payload.account) {
+      authUser = payload.account;
+      renderProfileIdentity();
+    }
+    if (payload.flagged) {
+      if (lastResult?.id === record.id) {
+        setResultRank(
+          payload.botRank ? `quarantined · bot #${payload.botRank}` : "quarantined · bot board",
+          "bot",
+        );
+      }
+      showToast("bot signature detected — moved to the bot board");
+    } else {
+      if (lastResult?.id === record.id) setResultRank(`#${payload.rank} ${label}`);
+      showToast(
+        payload.improved
+          ? `ranked #${payload.rank} ${label}`
+          : `${label} best #${payload.rank}`,
+      );
+    }
+    if (currentView === "leaderboard") void loadLeaderboard();
+  } catch (error) {
+    if (lastResult?.id === record.id) setResultRank("not ranked");
+    showToast(error.message);
+  }
+}
+
+async function handleAuthSubmit(event) {
+  event.preventDefault();
+  const form = event.target.closest("#authForm");
+  if (!form) return;
+  const username = $("#authUsername", form)?.value.trim() || "";
+  const password = $("#authPassword", form)?.value || "";
+  const errorNode = $("#authError", form);
+  const submit = form.querySelector('button[type="submit"]');
+  if (errorNode) {
+    errorNode.hidden = true;
+    errorNode.textContent = "";
+  }
+  if (submit) submit.disabled = true;
+  try {
+    const payload = await api.post(authMode === "login" ? "/api/login" : "/api/register", {
+      username,
+      password,
+    });
+    authUser = payload.user;
+    renderProfileIdentity();
+    showToast(`${authMode === "login" ? "signed in" : "account created"} as ${authUser.username}`);
+    await loadLeaderboard();
+    if (["daily", "board"].includes(lastResult?.source) && !lastResult.submitted) {
+      void submitRankedScore(lastResult);
+    }
+  } catch (error) {
+    if (errorNode) {
+      errorNode.hidden = false;
+      errorNode.textContent = error.message;
+    }
+  } finally {
+    if (submit?.isConnected) submit.disabled = false;
+  }
+}
+
+async function signOut() {
+  try {
+    await api.post("/api/logout");
+  } catch {
+    // A stale session is still cleared locally below.
+  }
+  authUser = null;
+  renderProfileIdentity();
+  renderAccountBox();
+  showToast("signed out");
+  await loadLeaderboard();
+}
+
+function onAccountClick(event) {
+  const mode = event.target.closest("[data-auth-mode]");
+  if (mode) {
+    authMode = mode.dataset.authMode;
+    renderAccountBox();
+    $("#authUsername", el.accountBox)?.focus();
+    return;
+  }
+  if (event.target.closest('[data-account-action="logout"]')) void signOut();
+}
+
 const SETTING_LABELS = {
   liveWpm: "live wpm",
   smoothCaret: "smooth caret",
@@ -1139,7 +1793,7 @@ function commandCatalog() {
       id: "restart",
       label: "restart test",
       meta: "test",
-      run: () => startNewTest({ autofocus: true }),
+      run: () => restartCurrentTest(),
     },
     {
       id: "next",
@@ -1151,11 +1805,32 @@ function commandCatalog() {
       id: "repeat",
       label: "repeat this snippet",
       meta: "test",
-      run: () => startNewTest({ snippet: repeatSnippet || activeTest?.snippet || null, autofocus: true }),
+      run: () => repeatTest(),
     },
     { id: "view:test", label: "go to typing test", meta: "view", run: () => navigate("test") },
     { id: "view:profile", label: "go to profile", meta: "view", run: () => navigate("profile") },
+    { id: "view:leaderboard", label: "go to leaderboard", meta: "view", run: () => navigate("leaderboard") },
+    {
+      id: "view:bots",
+      label: "show bot leaderboard",
+      meta: "integrity",
+      run: () => {
+        navigate("leaderboard");
+        window.setTimeout(
+          () => el.botPanel?.scrollIntoView({ behavior: "smooth", block: "start" }),
+          420,
+        );
+      },
+    },
     { id: "view:about", label: "go to about", meta: "view", run: () => navigate("about") },
+    { id: "custom", label: "paste your own code", meta: "test", run: () => openCustom() },
+    { id: "daily", label: "start today's daily challenge", meta: "leaderboard", run: () => startDailyChallenge() },
+    {
+      id: "board",
+      label: "start selected time board",
+      meta: "leaderboard",
+      run: () => startBoardChallenge(),
+    },
     { id: "settings", label: "open settings", meta: "view", run: () => openSettings() },
     { id: "export", label: "export data as json", meta: "data", run: () => exportData() },
   ];
@@ -1290,7 +1965,7 @@ function disarmRestart() {
 function confirmRestart() {
   if (!restartArmed) return false;
   disarmRestart();
-  startNewTest({ autofocus: true });
+  restartCurrentTest();
   return true;
 }
 
@@ -1470,6 +2145,18 @@ function makeCharNode(expected, index, tokenClass) {
 
 function renderSnippetHeader() {
   const language = getLanguage(activeTest.language);
+  if (activeTest.source === "custom") {
+    el.snippetPath.textContent = `${language.name.toLowerCase()} / your pasted code · custom`;
+    return;
+  }
+  if (activeTest.source === "daily") {
+    el.snippetPath.textContent = `daily challenge / ${activeTest.snippet.title} · full snippet`;
+    return;
+  }
+  if (activeTest.source === "board") {
+    el.snippetPath.textContent = `ranked board / ${language.name.toLowerCase()} · ${activeTest.difficulty} · ${activeTest.limit}s`;
+    return;
+  }
   el.snippetPath.textContent = `${language.name.toLowerCase()} / ${activeTest.snippet.title} · ${activeTest.difficulty}`;
 }
 
@@ -1498,23 +2185,91 @@ function nextSnippet(language, difficulty, previousTitle = "") {
   return snippet;
 }
 
-function startNewTest({ snippet = null, autofocus = true } = {}) {
+function timedSnippet(language, difficulty, limit, previousTitle = "") {
+  const first = nextSnippet(language, difficulty, previousTitle);
+  if (!limit || limit <= 0) return first;
+
+  const target = boardTargetChars(limit);
+  let code = normalizeCode(first.code);
+  let lastTitle = first.title;
+  let count = 1;
+  while (code.length < target) {
+    const next = nextSnippet(language, difficulty, lastTitle);
+    code += `\n\n${normalizeCode(next.code)}`;
+    lastTitle = next.title;
+    count += 1;
+  }
+  return {
+    title: count === 1 ? first.title : `${first.title} +${count - 1} more`,
+    difficulty,
+    code,
+  };
+}
+
+function restartCurrentTest() {
+  startNewTest({
+    snippet: activeTest?.snippet || null,
+    source: activeTest?.source || "library",
+    challenge: activeTest?.challenge || null,
+    limit: activeTest?.limit,
+    difficulty: activeTest?.difficulty || null,
+    autofocus: true,
+  });
+}
+
+function repeatTest() {
+  const context = repeatContext || {
+    source: activeTest?.source || "library",
+    challenge: activeTest?.challenge || null,
+    limit: activeTest?.limit,
+    difficulty: activeTest?.difficulty || null,
+  };
+  startNewTest({
+    snippet: repeatSnippet || activeTest?.snippet || null,
+    ...context,
+    autofocus: true,
+  });
+}
+
+function startNewTest({
+  snippet = null,
+  autofocus = true,
+  source = "library",
+  challenge = null,
+  limit = null,
+  difficulty = null,
+} = {}) {
   if (activeTest?.timerId) window.clearInterval(activeTest.timerId);
   closeLanguagePopover();
   disarmRestart();
 
   const language = getLanguage(store.settings.language);
-  const difficulty = store.settings.difficulty;
+  const resolvedLimit =
+    limit === null || limit === undefined ? Number(store.settings.limit) : Number(limit);
   const previousTitle = activeTest?.snippet?.title || "";
-  const chosen = snippet || nextSnippet(store.settings.language, difficulty, previousTitle);
+  const chosen =
+    snippet || timedSnippet(store.settings.language, store.settings.difficulty, resolvedLimit, previousTitle);
   const code = normalizeCode(chosen.code);
+  const resolvedSource = snippet ? source : "library";
+  const resolvedDifficulty =
+    difficulty ||
+    (resolvedSource === "daily"
+      ? "daily"
+      : resolvedSource === "custom"
+        ? "custom"
+        : store.settings.difficulty);
 
   activeTest = {
     snippet: chosen,
     code,
+    chars: code.length,
     language: store.settings.language,
-    difficulty,
-    limit: Number(store.settings.limit),
+    difficulty: resolvedDifficulty,
+    limit: resolvedLimit,
+    source: resolvedSource,
+    challenge,
+    challengeId: challenge?.id || null,
+    boardId: challenge?.boardId || null,
     statuses: new Array(code.length).fill("pending"),
     typedChars: new Array(code.length).fill(""),
     index: 0,
@@ -1531,6 +2286,17 @@ function startNewTest({ snippet = null, autofocus = true } = {}) {
     samples: [],
     timerId: null,
     syntax: null,
+    integrity: {
+      lastKeyAt: 0,
+      intervals: [],
+      backspaces: 0,
+      pasteAttempts: 0,
+      bulkInputs: 0,
+      bulkInputChars: 0,
+      untrustedEvents: 0,
+      focusLosses: 0,
+      automation: Boolean(window.navigator?.webdriver),
+    },
     pairs: buildPairMap(code, language.id),
     pairLinks: new Map(),
     pairOwners: new Map(),
@@ -1543,6 +2309,7 @@ function startNewTest({ snippet = null, autofocus = true } = {}) {
   el.typingShell.classList.remove("is-complete");
   el.liveErrorsStat.classList.remove("has-errors");
   el.caret.style.opacity = "1";
+  setResultRank("");
   setView("test");
   renderConfig();
   renderSnippetHeader();
@@ -1595,9 +2362,23 @@ function skipIndent() {
   }
 }
 
+function noteKeystroke() {
+  if (!activeTest?.integrity) return;
+  const now = performance.now();
+  const last = activeTest.integrity.lastKeyAt;
+  if (last > 0 && now >= last) {
+    activeTest.integrity.intervals.push(Math.round((now - last) * 10) / 10);
+    if (activeTest.integrity.intervals.length > 480) {
+      activeTest.integrity.intervals.shift();
+    }
+  }
+  activeTest.integrity.lastKeyAt = now;
+}
+
 function handleChar(char) {
   if (!activeTest || activeTest.finished || activeTest.paused) return;
   if (!activeTest.started) startTest();
+  noteKeystroke();
   if (activeTest.index >= activeTest.code.length) return;
 
   const typedIndex = activeTest.index;
@@ -1650,6 +2431,7 @@ function handleChar(char) {
 function backspace() {
   if (!activeTest || !activeTest.started || activeTest.finished || activeTest.paused) return;
   if (activeTest.index <= 0) return;
+  if (activeTest.integrity) activeTest.integrity.backspaces += 1;
 
   let index = activeTest.index - 1;
   while (index >= 0 && activeTest.statuses[index] === "auto") {
@@ -1721,6 +2503,10 @@ function finishTest() {
     date: new Date().toISOString(),
     language: activeTest.language,
     difficulty: activeTest.difficulty,
+    source: activeTest.source,
+    challengeId: activeTest.challengeId,
+    boardId: activeTest.boardId,
+    chars: activeTest.code.length,
     limit: activeTest.limit,
     title: activeTest.snippet.title,
     wpm,
@@ -1739,9 +2525,16 @@ function finishTest() {
       raw: Math.round(sample.raw),
       errors: sample.errors,
     })),
+    telemetry: integritySummary(activeTest),
   };
 
   repeatSnippet = activeTest.snippet;
+  repeatContext = {
+    source: activeTest.source,
+    challenge: activeTest.challenge,
+    limit: activeTest.limit,
+    difficulty: activeTest.difficulty,
+  };
   lastResult = record;
   store.tests.push(record);
   store.tests = store.tests.slice(-200);
@@ -1749,14 +2542,29 @@ function finishTest() {
   el.typingShell.classList.add("is-complete");
   updateTimerDisplay();
   showResults(record);
+  if (record.source === "daily" || record.source === "board") {
+    if (authUser) {
+      setResultRank("submitting…");
+      void submitRankedScore(record);
+    } else {
+      setResultRank("sign in on leaderboard to rank");
+    }
+  } else {
+    setResultRank("");
+  }
 }
 
 function showResults(result) {
   setView("results");
   const language = getLanguage(result.language);
-  el.resultContext.textContent = `${language.name.toLowerCase()} · ${
-    result.limit ? `${result.limit}s sprint` : "snippet"
-  }`;
+  el.resultContext.textContent =
+    result.source === "daily"
+      ? `daily challenge · ${result.challengeId?.replace("daily:", "") || "today"}`
+      : result.source === "board"
+        ? `${language.name.toLowerCase()} · ${result.difficulty} · ${result.limit}s board`
+        : result.source === "custom"
+          ? `${language.name.toLowerCase()} · your code`
+          : `${language.name.toLowerCase()} · ${result.limit ? `${result.limit}s sprint` : "snippet"}`;
   el.resultWpm.textContent = result.wpm;
   el.resultAcc.textContent = `${result.accuracy}%`;
   el.resultRaw.textContent = result.raw;
@@ -1764,7 +2572,7 @@ function showResults(result) {
   el.resultTime.textContent = formatTestTime(result.duration);
   el.resultErrors.textContent = result.errors;
   el.resultChars.textContent = `${result.correct}/${result.incorrect}/${result.auto}`;
-  el.resultSnippet.textContent = result.title;
+  el.resultSnippet.textContent = result.source === "custom" ? "your pasted code" : result.title;
   el.resultLanguage.textContent = language.name.toLowerCase();
   el.resultPb.classList.toggle("is-visible", Boolean(result.isPb));
   el.resultPb.title = result.isPb ? "New personal best for this language" : "";
@@ -1792,6 +2600,21 @@ function bindEvents() {
   el.settingsModal.addEventListener("click", (event) => {
     if (event.target === el.settingsModal) closeSettings();
   });
+
+  el.customButton.addEventListener("click", openCustom);
+  el.closeCustom.addEventListener("click", closeCustom);
+  el.cancelCustom.addEventListener("click", closeCustom);
+  el.startCustom.addEventListener("click", startCustomTest);
+  el.customModal.addEventListener("click", (event) => {
+    if (event.target === el.customModal) closeCustom();
+  });
+  el.dailyStartButton.addEventListener("click", () => void startDailyChallenge());
+  el.boardStartButton.addEventListener("click", () => void startBoardChallenge());
+  [el.boardLanguage, el.boardLimit, el.boardDifficulty].forEach((select) => {
+    select.addEventListener("change", () => void loadBoard());
+  });
+  el.accountBox.addEventListener("click", onAccountClick);
+  el.accountBox.addEventListener("submit", handleAuthSubmit);
 
   el.languageButton.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -1821,9 +2644,7 @@ function bindEvents() {
     setDifficulty(button.dataset.difficulty);
   });
 
-  el.restartButton.addEventListener("click", () => {
-    startNewTest({ snippet: activeTest?.snippet || null, autofocus: true });
-  });
+  el.restartButton.addEventListener("click", restartCurrentTest);
 
   el.cycleButton.addEventListener("click", () => {
     startNewTest({ autofocus: true });
@@ -1831,29 +2652,46 @@ function bindEvents() {
 
   el.typingInput.addEventListener("keydown", onTypingKeydown);
   el.typingInput.addEventListener("beforeinput", (event) => {
+    if (!event.isTrusted && activeTest?.integrity) {
+      activeTest.integrity.untrustedEvents += 1;
+    }
     if (event.inputType?.startsWith("delete")) {
       event.preventDefault();
       backspace();
     }
   });
-  el.typingInput.addEventListener("input", () => {
+  el.typingInput.addEventListener("paste", (event) => {
+    event.preventDefault();
+    if (!activeTest || activeTest.finished) return;
+    if (activeTest.integrity) activeTest.integrity.pasteAttempts += 1;
+    showToast("paste is disabled during a test");
+  });
+  el.typingInput.addEventListener("input", (event) => {
     const value = el.typingInput.value;
     el.typingInput.value = "";
     if (!value) return;
+    if (activeTest?.integrity) {
+      if (value.length > 1) {
+        activeTest.integrity.bulkInputs += 1;
+        activeTest.integrity.bulkInputChars += value.length;
+      }
+      if (!event.isTrusted) activeTest.integrity.untrustedEvents += 1;
+    }
     for (const char of value) handleChar(char === "\r" ? "\n" : char);
   });
   el.typingInput.addEventListener("focus", () => {
     document.body.classList.remove("is-paused");
   });
   el.typingInput.addEventListener("blur", () => {
-    if (activeTest?.started && !activeTest.finished) document.body.classList.add("is-paused");
+    if (activeTest?.started && !activeTest.finished) {
+      if (activeTest.integrity) activeTest.integrity.focusLosses += 1;
+      document.body.classList.add("is-paused");
+    }
   });
 
   el.closeResults.addEventListener("click", () => startNewTest({ autofocus: true }));
   el.nextTestButton.addEventListener("click", () => startNewTest({ autofocus: true }));
-  el.repeatTestButton.addEventListener("click", () => {
-    startNewTest({ snippet: repeatSnippet || activeTest?.snippet || null, autofocus: true });
-  });
+  el.repeatTestButton.addEventListener("click", repeatTest);
 
   el.themeGrid.addEventListener("click", (event) => {
     const button = event.target.closest("[data-theme-id]");
@@ -1943,6 +2781,7 @@ function onCommandKeydown(event) {
 
 function onTypingKeydown(event) {
   if (!activeTest || activeTest.finished) return;
+  if (!event.isTrusted && activeTest.integrity) activeTest.integrity.untrustedEvents += 1;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
 
   if (event.key === "Tab") {
@@ -1976,6 +2815,7 @@ function onGlobalKeydown(event) {
 
   const paletteOpen = el.commandPalette.classList.contains("is-open");
   const settingsOpen = el.settingsModal.classList.contains("is-open");
+  const customOpen = el.customModal.classList.contains("is-open");
   const withModifier = event.metaKey || event.ctrlKey;
 
   if (withModifier && event.shiftKey && event.key.toLowerCase() === "p") {
@@ -1989,6 +2829,11 @@ function onGlobalKeydown(event) {
     if (paletteOpen) {
       event.preventDefault();
       closeCommandPalette();
+      return;
+    }
+    if (customOpen) {
+      event.preventDefault();
+      closeCustom();
       return;
     }
     if (settingsOpen) {
@@ -2008,7 +2853,7 @@ function onGlobalKeydown(event) {
     return;
   }
 
-  if (paletteOpen || settingsOpen) return;
+  if (paletteOpen || settingsOpen || customOpen) return;
 
   if (withModifier && event.key === "Enter") {
     if (currentView === "test" || currentView === "results") {
@@ -2090,6 +2935,8 @@ function clearStats() {
   store.tests = [];
   lastResult = null;
   repeatSnippet = null;
+  repeatContext = null;
+  setResultRank("");
   saveStore();
   if (el.settingsModal.classList.contains("is-open")) syncSettingsForm();
   if (currentView === "results") {

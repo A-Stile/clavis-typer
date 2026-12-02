@@ -41,6 +41,13 @@
           </svg>
           <span>profile</span>
         </button>
+        <button class="nav-link" type="button" data-view-link="leaderboard" aria-label="Leaderboard">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 4h10v3a5 5 0 0 1-10 0V4Z" />
+            <path d="M7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3M12 12v5M8 20h8M9 17h6" />
+          </svg>
+          <span>leaderboard</span>
+        </button>
         <button class="nav-link" type="button" data-view-link="about" aria-label="About">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />
@@ -112,6 +119,16 @@
               <button class="config-button" type="button" data-difficulty="medium">medium</button>
               <button class="config-button" type="button" data-difficulty="hard">hard</button>
             </div>
+
+            <span class="config-divider" aria-hidden="true"></span>
+
+            <button class="config-button config-custom" id="customButton" type="button" title="Type your own pasted code">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="2" />
+                <path d="M8 9h8M8 13h8M8 17h5" />
+              </svg>
+              <span>paste</span>
+            </button>
 
             <span class="config-divider" aria-hidden="true"></span>
 
@@ -195,6 +212,7 @@
                 personal best
               </span>
               <span id="resultContext">python · 30s sprint</span>
+              <span class="rank-badge" id="resultRank" hidden></span>
             </div>
             <button class="text-button" id="closeResults" type="button">close</button>
           </div>
@@ -265,7 +283,7 @@
           <div>
             <span class="eyebrow">local record</span>
             <h1><span data-username>guest</span><span class="heading-cursor">_</span></h1>
-            <p class="page-subtitle">Every run stays in this browser. No account, no sync, no one watching.</p>
+            <p class="page-subtitle">Your practice history stays in this browser. The leaderboard uses real accounts and one shared daily test.</p>
           </div>
           <div class="page-actions">
             <button class="secondary-button" id="exportButton" type="button">
@@ -363,6 +381,153 @@
         </div>
       </section>
 
+      <section class="view page-view" id="view-leaderboard" aria-label="Leaderboard">
+        <div class="page-header">
+          <div>
+            <span class="eyebrow">real accounts · one shared test</span>
+            <h1>leaderboard<span class="heading-cursor">_</span></h1>
+            <p class="page-subtitle">
+              Type the shared daily snippet, or race a fixed board for any language, difficulty and time
+              range. Only registered accounts can post a score.
+            </p>
+          </div>
+          <div class="page-actions">
+            <button class="primary-button" id="dailyStartButton" type="button">type today's challenge</button>
+          </div>
+        </div>
+
+        <div class="leaderboard-grid">
+          <section class="panel daily-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="panel-label">daily challenge</span>
+                <h2 id="dailyTitle">loading…</h2>
+              </div>
+              <span class="panel-note" id="dailyMeta">—</span>
+            </div>
+            <p class="daily-copy" id="dailyCopy">
+              One snippet for everyone, in full-snippet mode. Ranked by WPM, with accuracy counted and
+              a minimum of 85%.
+            </p>
+            <pre class="daily-preview" id="dailyPreview" aria-hidden="true"></pre>
+          </section>
+
+          <section class="panel account-panel" id="accountBox" aria-label="Leaderboard account">
+            <div class="account-loading">checking account…</div>
+          </section>
+        </div>
+
+        <section class="panel ladder-panel">
+          <div class="panel-heading">
+            <div>
+              <span class="panel-label">daily</span>
+              <h2>fastest clean runs</h2>
+            </div>
+            <span class="panel-note" id="ladderNote">—</span>
+          </div>
+          <div class="table-wrap">
+            <table class="history-table ladder-table">
+              <thead>
+                <tr>
+                  <th>rank</th>
+                  <th>typist</th>
+                  <th>wpm</th>
+                  <th>acc</th>
+                  <th>time</th>
+                  <th class="align-right">when</th>
+                </tr>
+              </thead>
+              <tbody id="ladderBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel board-panel">
+          <div class="panel-heading">
+            <div>
+              <span class="panel-label">time boards</span>
+              <h2>speed by language</h2>
+            </div>
+            <span class="panel-note" id="boardMeta">—</span>
+          </div>
+          <div class="board-controls">
+            <label class="board-field">
+              <span>language</span>
+              <select class="field-select" id="boardLanguage"></select>
+            </label>
+            <label class="board-field">
+              <span>difficulty</span>
+              <select class="field-select" id="boardDifficulty"></select>
+            </label>
+            <label class="board-field">
+              <span>time</span>
+              <select class="field-select" id="boardLimit"></select>
+            </label>
+            <button class="primary-button" id="boardStartButton" type="button">type this board</button>
+          </div>
+          <p class="daily-copy" id="boardCopy">
+            Every ranked run on a board uses the same fixed text, generated long enough that the timer
+            always runs out first. Accuracy must be at least 85%.
+          </p>
+          <h3 class="board-title" id="boardTitle">loading…</h3>
+          <pre class="daily-preview" id="boardPreview" aria-hidden="true"></pre>
+        </section>
+
+        <section class="panel ladder-panel board-ladder-panel">
+          <div class="panel-heading">
+            <div>
+              <span class="panel-label">selected board</span>
+              <h2>board leaders</h2>
+            </div>
+            <span class="panel-note" id="boardLadderNote">—</span>
+          </div>
+          <div class="table-wrap">
+            <table class="history-table ladder-table">
+              <thead>
+                <tr>
+                  <th>rank</th>
+                  <th>typist</th>
+                  <th>wpm</th>
+                  <th>acc</th>
+                  <th>time</th>
+                  <th class="align-right">when</th>
+                </tr>
+              </thead>
+              <tbody id="boardLadderBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel ladder-panel bot-panel" id="botPanel">
+          <div class="panel-heading">
+            <div>
+              <span class="panel-label">quarantine</span>
+              <h2>bot leaderboard</h2>
+            </div>
+            <span class="panel-note" id="botLadderNote">—</span>
+          </div>
+          <p class="bot-copy">
+            Accounts that trip the integrity engine are removed from every human ladder forever. Their
+            best run is preserved here as evidence, with the signal that caught it.
+          </p>
+          <div class="table-wrap">
+            <table class="history-table ladder-table bot-table">
+              <thead>
+                <tr>
+                  <th>rank</th>
+                  <th>bot</th>
+                  <th>wpm</th>
+                  <th>run</th>
+                  <th>detection</th>
+                  <th class="align-right">caught</th>
+                </tr>
+              </thead>
+              <tbody id="botLadderBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
       <section class="view page-view" id="view-about" aria-label="About clavis">
         <div class="about-hero">
           <span class="eyebrow">festina lente</span>
@@ -395,8 +560,8 @@
           </article>
           <article class="about-card">
             <span class="panel-label">your data</span>
-            <h2>Yours, locally</h2>
-            <p>Everything lives in this browser. Export a JSON file whenever you like. There is no account to abandon.</p>
+            <h2>Practice locally, compare honestly</h2>
+            <p>Your history and pasted code stay in this browser. The leaderboard needs a real account and compares the same daily snippet for everyone.</p>
           </article>
         </div>
 
@@ -449,6 +614,48 @@
         <div class="command-foot">
           <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
           <span><kbd>↵</kbd> run</span>
+        </div>
+      </section>
+    </div>
+
+    <div class="modal-backdrop" id="customModal" aria-hidden="true" inert>
+      <section class="settings-panel custom-panel" role="dialog" aria-modal="true" aria-labelledby="customTitle">
+        <div class="settings-head">
+          <div>
+            <span class="eyebrow">your code</span>
+            <h2 id="customTitle">paste a snippet</h2>
+          </div>
+          <button class="icon-button" id="closeCustom" type="button" aria-label="Close custom code">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+
+        <div class="settings-body">
+          <label class="field">
+            <span>language</span>
+            <select class="field-select" id="customLanguage"></select>
+          </label>
+          <label class="field custom-code-field">
+            <span>code</span>
+            <textarea
+              class="custom-code-input"
+              id="customCode"
+              placeholder="Paste anything — one line or a whole file."
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              autocorrect="off"
+            ></textarea>
+          </label>
+          <p class="custom-note">
+            No length limit. Your code stays in this browser and is practice only — it never goes to
+            the leaderboard.
+          </p>
+        </div>
+
+        <div class="settings-foot">
+          <button class="secondary-button" id="cancelCustom" type="button">cancel</button>
+          <button class="primary-button" id="startCustom" type="button">type this</button>
         </div>
       </section>
     </div>

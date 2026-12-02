@@ -1,0 +1,14 @@
+{
+  "name": "clavis",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "A quiet typing desk for programmers, with real accounts and a daily leaderboard.",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
