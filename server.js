@@ -52,13 +52,13 @@ const ALL_SNIPPETS = LANGUAGES.flatMap((language) =>
   })),
 );
 
-const sessions = new Map();
-const rateLimits = new Map();
 const dailyCache = new Map();
 const boardCache = new Map();
-let db = loadDb();
+let db = freshDb();
+let dbEtag = null;
+let storage = null;
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(status, message) {
     super(message);
     this.status = status;
@@ -69,33 +69,100 @@ function freshDb() {
   return { version: 2, users: [], scores: [] };
 }
 
-function loadDb() {
-  try {
-    if (!fs.existsSync(DB_FILE)) return freshDb();
-    const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-    return {
-      version: 2,
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      scores: Array.isArray(parsed.scores) ? parsed.scores : [],
-    };
-  } catch (error) {
-    console.warn(`Could not read ${DB_FILE}; starting with an empty store.`, error.message);
-    try {
-      const backup = `${DB_FILE}.corrupt-${Date.now()}`;
-      fs.renameSync(DB_FILE, backup);
-      console.warn(`Moved the unreadable store to ${backup}.`);
-    } catch {
-      // Nothing else to do; a fresh store will be written on the next change.
-    }
-    return freshDb();
-  }
+function normalizeDb(parsed) {
+  return {
+    version: 2,
+    users: Array.isArray(parsed?.users) ? parsed.users : [],
+    scores: Array.isArray(parsed?.scores) ? parsed.scores : [],
+  };
 }
 
-function persistDb() {
-  fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-  const temporary = `${DB_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(db, null, 2));
-  fs.renameSync(temporary, DB_FILE);
+function createFileStorage() {
+  let cached = null;
+  const sessions = new Map();
+  const rateLimits = new Map();
+
+  function readDb() {
+    try {
+      if (!fs.existsSync(DB_FILE)) return freshDb();
+      return normalizeDb(JSON.parse(fs.readFileSync(DB_FILE, "utf8")));
+    } catch (error) {
+      console.warn(`Could not read ${DB_FILE}; starting with an empty store.`, error.message);
+      try {
+        const backup = `${DB_FILE}.corrupt-${Date.now()}`;
+        fs.renameSync(DB_FILE, backup);
+        console.warn(`Moved the unreadable store to ${backup}.`);
+      } catch {
+        // Nothing else to do; a fresh store will be written on the next change.
+      }
+      return freshDb();
+    }
+  }
+
+  return {
+    async loadDb() {
+      if (!cached) cached = readDb();
+      return { db: cached, etag: null };
+    },
+
+    async saveDb(next) {
+      cached = next;
+      fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+      const temporary = `${DB_FILE}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2));
+      fs.renameSync(temporary, DB_FILE);
+      return { etag: null };
+    },
+
+    async getSession(token) {
+      const session = sessions.get(token);
+      if (!session) return null;
+      if (session.expiresAt < Date.now()) {
+        sessions.delete(token);
+        return null;
+      }
+      return session;
+    },
+
+    async setSession(token, session) {
+      sessions.set(token, session);
+    },
+
+    async deleteSession(token) {
+      sessions.delete(token);
+    },
+
+    async rateLimit(key, max, windowMs) {
+      const now = Date.now();
+      const record = rateLimits.get(key);
+      if (!record || record.resetAt < now) {
+        rateLimits.set(key, { count: 1, resetAt: now + windowMs });
+        return true;
+      }
+      if (record.count >= max) return false;
+      record.count += 1;
+      return true;
+    },
+  };
+}
+
+storage = createFileStorage();
+
+export function configureStorage(next) {
+  storage = next;
+  db = freshDb();
+  dbEtag = null;
+}
+
+async function loadState() {
+  const loaded = await storage.loadDb();
+  db = normalizeDb(loaded?.db ?? loaded);
+  dbEtag = loaded?.etag ?? null;
+}
+
+async function persistDb() {
+  const result = await storage.saveDb(db, dbEtag);
+  dbEtag = result?.etag ?? null;
 }
 
 function normalizeCode(code) {
@@ -218,9 +285,9 @@ function verifyPassword(password, user) {
   return attempted.length === stored.length && timingSafeEqual(attempted, stored);
 }
 
-function parseCookies(request) {
+function parseCookies(value) {
   const cookies = {};
-  for (const part of String(request.headers.cookie || "").split(";")) {
+  for (const part of String(value || "").split(";")) {
     const [name, ...rest] = part.trim().split("=");
     if (name) cookies[name] = rest.join("=");
   }
@@ -238,53 +305,36 @@ function clientIp(request) {
   return forwarded.split(",")[0].trim() || request.socket.remoteAddress || "unknown";
 }
 
-function setSessionCookie(response, token, request) {
-  const secure = isSecure(request) ? "; Secure" : "";
-  const sameSite = CORS_ORIGINS.length ? "None" : "Lax";
-  response.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=${token}; HttpOnly; Path=/; Max-Age=${Math.floor(SESSION_TTL / 1000)}; SameSite=${sameSite}${secure}`,
-  );
+function sessionCookie(token, { secure = false, sameSite = "Lax" } = {}) {
+  const secureFlag = secure ? "; Secure" : "";
+  return `${COOKIE_NAME}=${token}; HttpOnly; Path=/; Max-Age=${Math.floor(SESSION_TTL / 1000)}; SameSite=${sameSite}${secureFlag}`;
 }
 
-function clearSessionCookie(response, request) {
-  const secure = isSecure(request) ? "; Secure" : "";
-  const sameSite = CORS_ORIGINS.length ? "None" : "Lax";
-  response.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=${sameSite}${secure}`,
-  );
+function clearSessionCookie({ secure = false, sameSite = "Lax" } = {}) {
+  const secureFlag = secure ? "; Secure" : "";
+  return `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=${sameSite}${secureFlag}`;
 }
 
-function createSession(userId) {
+async function createSession(userId) {
   const token = randomBytes(32).toString("base64url");
-  sessions.set(token, { userId, expiresAt: Date.now() + SESSION_TTL });
+  await storage.setSession(token, { userId, expiresAt: Date.now() + SESSION_TTL });
   return token;
 }
 
-function currentUser(request) {
-  const token = parseCookies(request)[COOKIE_NAME];
+async function currentUser(headers) {
+  const token = parseCookies(headers.cookie)[COOKIE_NAME];
   if (!token) return null;
-  const session = sessions.get(token);
+  const session = await storage.getSession(token);
   if (!session) return null;
   if (session.expiresAt < Date.now()) {
-    sessions.delete(token);
+    await storage.deleteSession(token);
     return null;
   }
   return db.users.find((user) => user.id === session.userId) || null;
 }
 
-function rateLimit(request, bucket, max, windowMs) {
-  const key = `${clientIp(request)}:${bucket}`;
-  const now = Date.now();
-  const record = rateLimits.get(key);
-  if (!record || record.resetAt < now) {
-    rateLimits.set(key, { count: 1, resetAt: now + windowMs });
-    return true;
-  }
-  if (record.count >= max) return false;
-  record.count += 1;
-  return true;
+async function rateLimit(ip, bucket, max, windowMs) {
+  return storage.rateLimit(`${ip}:${bucket}`, max, windowMs);
 }
 
 function rankedScores(challengeId, { bots = false } = {}) {
@@ -376,9 +426,9 @@ function applyBaseHeaders(request, response) {
   }
 }
 
-function json(response, status, body) {
+function json(response, status, body, headers = {}) {
   if (status === 204) {
-    response.writeHead(204);
+    response.writeHead(204, headers);
     response.end();
     return;
   }
@@ -386,6 +436,7 @@ function json(response, status, body) {
   response.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
+    ...headers,
   });
   response.end(payload);
 }
@@ -408,9 +459,11 @@ function readBody(request) {
   });
 }
 
-async function parseJson(request) {
-  const raw = await readBody(request);
+function parseJson(raw) {
   if (!raw) return {};
+  if (new TextEncoder().encode(raw).length > 64 * 1024) {
+    throw new ApiError(413, "payload too large");
+  }
   try {
     return JSON.parse(raw);
   } catch {
@@ -665,24 +718,49 @@ function flagUserAsBot(user, signals, { risk, wpm }) {
   user.bot.peakWpm = Math.max(Number(user.bot.peakWpm) || 0, Math.round(wpm));
 }
 
-async function handleApi(request, response, url) {
-  const { pathname } = url;
-  const method = request.method;
+export async function handleApi(options) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      return await handleApiOnce(options);
+    } catch (error) {
+      if (error?.code === "DB_CONFLICT" && attempt < 3) continue;
+      throw error;
+    }
+  }
+  throw new ApiError(503, "the store is busy — try again");
+}
+
+async function handleApiOnce({
+  method,
+  pathname,
+  searchParams,
+  headers,
+  body: rawBody,
+  ip,
+  secure = false,
+  sameSite = "Lax",
+}) {
+  await loadState();
+  const reply = (status, payload, extraHeaders = {}) => ({
+    status,
+    body: payload,
+    headers: extraHeaders,
+  });
 
   if (method === "GET" && pathname === "/api/me") {
-    const user = currentUser(request);
-    return json(response, 200, { user: user ? publicUser(user) : null });
+    const user = await currentUser(headers);
+    return reply(200, { user: user ? publicUser(user) : null });
   }
 
   if (method === "GET" && pathname === "/api/daily") {
     // The browser needs the text to type it. The leaderboard response omits it again.
-    return json(response, 200, { challenge: getDaily() });
+    return reply(200, { challenge: getDaily() });
   }
 
   if (method === "GET" && pathname === "/api/leaderboard") {
     const challenge = getDaily();
     const all = rankedScores(challenge.id, { bots: false });
-    const user = currentUser(request);
+    const user = await currentUser(headers);
     const mine = user ? all.find((score) => score.userId === user.id) : null;
     const entries = all.slice(0, 20).map((score, index) => ({
       rank: index + 1,
@@ -694,7 +772,7 @@ async function handleApi(request, response, url) {
       createdAt: score.createdAt,
       isMe: Boolean(user && score.userId === user.id),
     }));
-    return json(response, 200, {
+    return reply(200, {
       challenge: publicChallenge(challenge),
       entries,
       total: all.length,
@@ -712,15 +790,15 @@ async function handleApi(request, response, url) {
 
   if (method === "GET" && pathname === "/api/board") {
     const query = normalizeBoardQuery({
-      language: url.searchParams.get("language"),
-      difficulty: url.searchParams.get("difficulty"),
-      limit: url.searchParams.get("limit"),
+      language: searchParams.get("language"),
+      difficulty: searchParams.get("difficulty"),
+      limit: searchParams.get("limit"),
     });
     if (!query) throw new ApiError(400, "invalid board selection");
 
     const challenge = getBoardChallenge(query.language, query.difficulty, query.limit);
     const all = rankedScores(challenge.id, { bots: false });
-    const user = currentUser(request);
+    const user = await currentUser(headers);
     const mine = user ? all.find((score) => score.userId === user.id) : null;
     const entries = all.slice(0, 20).map((score, index) => ({
       rank: index + 1,
@@ -732,7 +810,7 @@ async function handleApi(request, response, url) {
       createdAt: score.createdAt,
       isMe: Boolean(user && score.userId === user.id),
     }));
-    return json(response, 200, {
+    return reply(200, {
       challenge,
       board: {
         boardId: challenge.boardId,
@@ -752,14 +830,14 @@ async function handleApi(request, response, url) {
   }
 
   if (method === "GET" && pathname === "/api/bots") {
-    const user = currentUser(request);
+    const user = await currentUser(headers);
     const all = botLeaderboard();
     const entries = all.slice(0, 50).map((entry, index) => ({
       ...entry,
       rank: index + 1,
       isMe: Boolean(user && entry.userId === user.id),
     }));
-    return json(response, 200, {
+    return reply(200, {
       entries,
       total: all.length,
       account: user ? publicUser(user) : null,
@@ -767,10 +845,10 @@ async function handleApi(request, response, url) {
   }
 
   if (method === "POST" && (pathname === "/api/register" || pathname === "/api/login")) {
-    if (!rateLimit(request, "auth", 12, 10 * 60 * 1000)) {
+    if (!(await rateLimit(ip, "auth", 12, 10 * 60 * 1000))) {
       throw new ApiError(429, "too many attempts — try again in a few minutes");
     }
-    const body = await parseJson(request);
+    const body = parseJson(rawBody);
     const username = String(body.username || "").trim();
     const password = String(body.password || "");
     if (!/^[A-Za-z0-9_]{3,18}$/.test(username)) {
@@ -794,33 +872,44 @@ async function handleApi(request, response, url) {
         createdAt: new Date().toISOString(),
       };
       db.users.push(user);
-      persistDb();
-      setSessionCookie(response, createSession(user.id), request);
-      return json(response, 200, { user: publicUser(user) });
+      await persistDb();
+      const token = await createSession(user.id);
+      return reply(
+        200,
+        { user: publicUser(user) },
+        { "Set-Cookie": sessionCookie(token, { secure, sameSite }) },
+      );
     }
 
     if (!existing || !verifyPassword(password, existing)) {
       throw new ApiError(401, "username or password is incorrect");
     }
-    setSessionCookie(response, createSession(existing.id), request);
-    return json(response, 200, { user: publicUser(existing) });
+    const token = await createSession(existing.id);
+    return reply(
+      200,
+      { user: publicUser(existing) },
+      { "Set-Cookie": sessionCookie(token, { secure, sameSite }) },
+    );
   }
 
   if (method === "POST" && pathname === "/api/logout") {
-    const token = parseCookies(request)[COOKIE_NAME];
-    if (token) sessions.delete(token);
-    clearSessionCookie(response, request);
-    return json(response, 200, { ok: true });
+    const token = parseCookies(headers.cookie)[COOKIE_NAME];
+    if (token) await storage.deleteSession(token);
+    return reply(
+      200,
+      { ok: true },
+      { "Set-Cookie": clearSessionCookie({ secure, sameSite }) },
+    );
   }
 
   if (method === "POST" && pathname === "/api/scores") {
-    const user = currentUser(request);
+    const user = await currentUser(headers);
     if (!user) throw new ApiError(401, "sign in before posting a score");
-    if (!rateLimit(request, "scores", 40, 60 * 60 * 1000)) {
+    if (!(await rateLimit(ip, "scores", 40, 60 * 60 * 1000))) {
       throw new ApiError(429, "too many submissions — slow down a little");
     }
 
-    const body = await parseJson(request);
+    const body = parseJson(rawBody);
     const clientId = String(body.clientId || "").slice(0, 80);
     if (!clientId) throw new ApiError(400, "missing test id");
 
@@ -887,9 +976,9 @@ async function handleApi(request, response, url) {
           ],
           { risk: 100, wpm: Math.min(wpm, BOT_MAX_STORED_WPM) },
         );
-        persistDb();
+        await persistDb();
       }
-      return json(response, 200, {
+      return reply(200, {
         ok: true,
         improved: false,
         rank: isBotUser(user) ? null : rankOf(existingClient, existingClient.challengeId),
@@ -941,8 +1030,8 @@ async function handleApi(request, response, url) {
       (score) => score.userId === user.id && score.challengeId === challenge.id,
     );
     if (currentBest && storedWpm <= currentBest.wpm) {
-      if (flagged) persistDb();
-      return json(response, 200, {
+      if (flagged) await persistDb();
+      return reply(200, {
         ok: true,
         improved: false,
         rank: flagged ? null : rankOf(currentBest, challenge.id),
@@ -980,9 +1069,9 @@ async function handleApi(request, response, url) {
     } else {
       db.scores.push(score);
     }
-    persistDb();
+    await persistDb();
 
-    return json(response, 200, {
+    return reply(200, {
       ok: true,
       improved: true,
       rank: flagged ? null : rankOf(currentBest ? currentBest : score, challenge.id),
@@ -1046,7 +1135,21 @@ const server = http.createServer(async (request, response) => {
 
   try {
     const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-    if (url.pathname.startsWith("/api/")) return await handleApi(request, response, url);
+    if (url.pathname.startsWith("/api/")) {
+      const body =
+        request.method === "GET" || request.method === "HEAD" ? "" : await readBody(request);
+      const result = await handleApi({
+        method: request.method,
+        pathname: url.pathname,
+        searchParams: url.searchParams,
+        headers: request.headers,
+        body,
+        ip: clientIp(request),
+        secure: isSecure(request),
+        sameSite: CORS_ORIGINS.length ? "None" : "Lax",
+      });
+      return json(response, result.status, result.body, result.headers);
+    }
     if (request.method !== "GET" && request.method !== "HEAD") {
       return json(response, 405, { error: "method not allowed" });
     }
@@ -1058,7 +1161,22 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`clavis is running at http://localhost:${PORT}`);
-  console.log(`daily challenge: ${getDaily().id} · ${getDaily().title}`);
-});
+const runningOnNetlify = Boolean(
+  process.env.NETLIFY ||
+    process.env.NETLIFY_BLOBS_CONTEXT ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.LAMBDA_TASK_ROOT,
+);
+const isDirectRun =
+  !runningOnNetlify &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  server.listen(PORT, HOST, () => {
+    console.log(`clavis is running at http://localhost:${PORT}`);
+    console.log(`daily challenge: ${getDaily().id} · ${getDaily().title}`);
+  });
+}
+
+export { server };

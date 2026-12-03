@@ -28,8 +28,8 @@ registered accounts.
 
 ## Run it
 
-The app is dependency-free, but it uses ES modules and now includes a small Node server for accounts
-and the leaderboard. Node 18 or newer is required.
+The local server is dependency-free, but the app uses ES modules and includes a small Node server for
+accounts and the leaderboard. Node 18 or newer is required.
 
 ```sh
 cd progtype
@@ -47,10 +47,26 @@ For development with automatic restarts:
 npm run dev
 ```
 
-### Static hosting
+### Netlify
 
-You can still host the app as a static site (GitHub Pages, Netlify, S3, and so on). The typing app,
-custom pasted code and local stats work without a backend. The leaderboard needs the Node API:
+The repository is ready to deploy as-is. Netlify runs a small build that publishes only the app
+files, then runs the API as a Netlify Function:
+
+- **Publish directory:** `dist`
+- **Functions directory:** `netlify/functions`
+- **Build command:** `npm run build`
+
+`netlify.toml` already contains those settings. The build copies `index.html`, `css/`, `js/` and
+`_headers` into `dist/`, so `server.js`, the database directory and this README are never published
+as static files. `netlify/functions/api.js` handles every `/api/*` request, and
+`server/blob-storage.js` stores accounts, scores, permanent bot flags and 30-day login sessions in
+Netlify Blobs. Sessions survive function cold starts and redeploys, so signing in on the site keeps
+working on later visits.
+
+### Other static hosts
+
+You can still host the app as a static site (GitHub Pages, S3, and so on). The typing app, custom
+pasted code and local stats work without a backend. The leaderboard needs an API:
 
 1. Deploy `server.js` somewhere that runs Node (Render, Railway, Fly.io, a VPS).
 2. Point the static app at it by adding this **before** `js/app.js` loads in `index.html`:
@@ -127,18 +143,29 @@ That board shows the best retained run, the challenge, the first detection reaso
 was caught. There is no self-service unflag or reset.
 
 This is deliberately strict. Do not submit automated browser tests, pasted runs or scripted input as
-ranked scores. The host can inspect `server/data/clavis.json` if an account needs manual review.
+ranked scores. The host can inspect the `clavis` store in Netlify Blobs, or `server/data/clavis.json`
+when running locally, if an account needs manual review.
 
-Sessions live in memory, so restarting the server signs everyone out; scores, accounts and permanent
-bot flags survive in the JSON file.
+Sessions live in memory when you run `server.js` directly, so restarting the local server signs everyone
+out; scores, accounts and permanent bot flags survive in the JSON file. On Netlify, sessions are stored
+in Netlify Blobs alongside the database and survive cold starts and redeploys.
 
 ## Project layout
 
-```
+```text
 progtype/
 ├── index.html        # app shell and all views
-├── server.js         # static server + accounts, sessions and leaderboard API
-├── package.json      # start / dev scripts
+├── server.js         # local static server + shared accounts and leaderboard API
+├── server/
+│   ├── blob-storage.js # Netlify Blobs storage adapter
+│   └── data/         # local JSON database (gitignored)
+├── netlify/
+│   └── functions/
+│       └── api.js    # Netlify Function entry point for /api/*
+├── netlify.toml      # build, publish, functions and bundling configuration
+├── scripts/build.js  # copies the public app files into dist/ for Netlify
+├── _headers          # no-cache and security headers on Netlify
+├── package.json      # start / dev / build scripts and Netlify Blobs dependency
 ├── css/styles.css    # structure, responsive layout and base themes
 ├── css/skin.css      # clavis identity: type, palette, command line, refinements
 ├── js/snippets.js    # language definitions and code snippets
@@ -146,7 +173,6 @@ progtype/
 ├── js/api.js         # small fetch wrapper for the leaderboard API
 ├── js/config.js      # optional API base URL for split deployments
 ├── js/ranked.js      # shared time-board limits, ids and challenge sizing
-├── server/data/      # local JSON database (gitignored)
 └── README.md
 ```
 
@@ -179,9 +205,10 @@ back to system serif and monospace faces when offline.
 The local dashboard starts empty: every practice number comes from tests you actually typed in this
 browser. Pasted code never leaves the browser. For the leaderboard, the server stores the account
 name, a scrypt password hash, and the score fields needed for ranking (WPM, raw speed, accuracy,
-consistency, duration, language and timestamp). For flagged accounts it also retains the permanent
-flag, derived risk score and short detection reasons. Raw telemetry intervals are evaluated in memory
-and discarded. No email address or tracking is collected.
+consistency, duration, language and timestamp). On Netlify those records are kept in the site's
+Netlify Blob store; locally they are written to `server/data/clavis.json`. For flagged accounts it
+also retains the permanent flag, derived risk score and short detection reasons. Raw telemetry
+intervals are evaluated in memory and discarded. No email address or tracking is collected.
 
 Bot flags and the bot leaderboard are public. Do not use a username that you would not want shown on
 the quarantine board.

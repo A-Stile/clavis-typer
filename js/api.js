@@ -16,7 +16,7 @@ async function request(pathname, { method = "GET", body } = {}) {
   const contentType = response.headers.get("content-type") || "";
   if (!contentType.includes("application/json")) {
     throw new Error(
-      "Leaderboard needs the Node server. Start it with `npm start` or set the API URL in js/config.js.",
+      "Leaderboard service returned an unexpected response. Try again in a moment.",
     );
   }
 

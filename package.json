@@ -6,9 +6,13 @@
   "description": "A quiet typing desk for programmers, with real accounts and a daily leaderboard.",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "build": "node scripts/build.js"
   },
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^10.7.13"
   }
 }
